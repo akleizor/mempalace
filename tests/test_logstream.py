@@ -11,6 +11,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -242,6 +243,38 @@ class TestFilters:
         newest = _append(logstream, body="second")
         assert logstream.latest_event_id() == newest["id"]
 
+    def test_max_rowid_and_rowid_of_event(self, logstream):
+        assert logstream.max_rowid() == 0
+        first = _append(logstream, body="first")
+        last = _append(logstream, body="last")
+        assert logstream.max_rowid() == last["seq"]
+        assert logstream.rowid_of_event(first["id"]) == first["seq"]
+        assert logstream.rowid_of_event("evt_missing") is None
+
+    def test_raw_rowid_bounds_narrow_without_ids(self, logstream):
+        first = _append(logstream, body="a")
+        second = _append(logstream, body="b")
+        third = _append(logstream, body="c")
+        assert [e["id"] for e in logstream.list_events(since_rowid=first["seq"])] == [
+            second["id"],
+            third["id"],
+        ]
+        # until_rowid is inclusive: a poll reads exactly (since, until].
+        assert [e["id"] for e in logstream.list_events(until_rowid=second["seq"])] == [
+            first["id"],
+            second["id"],
+        ]
+        # ANDed with the id cursor, never replacing it.
+        assert [
+            e["id"]
+            for e in logstream.list_events(since_event_id=first["id"], until_rowid=second["seq"])
+        ] == [second["id"]]
+
+    def test_raw_rowid_bounds_are_validated(self, logstream):
+        for bad in (-1, "1", True, 1.5):
+            with pytest.raises(ValueError, match="rowid"):
+                logstream.list_events(since_rowid=bad)
+
 
 # ── Wait ──────────────────────────────────────────────────────────────────
 
@@ -300,6 +333,56 @@ class TestWait:
         assert not t.is_alive()
         assert results["wait"]["timed_out"] is False
         assert results["wait"]["events"][0]["correlation_id"] == "task_threaded"
+
+    def test_wait_polls_do_not_rescan_judged_rows(self, logstream, monkeypatch):
+        """GH-918: a waiter whose filter matches nothing must scan forward.
+
+        Before the watermark fix every poll re-read every row above the
+        start: on a busy hub a couple of such waiters burned multiple
+        cores with no tool call in flight. The seam is the query each
+        poll makes: once a poll has read to the end of the log and
+        matched nothing, the next poll's scan bound must already sit
+        there — the judged gap never reopens.
+        """
+        for i in range(5):
+            _append(logstream, correlation_id=f"other_{i}")
+        eof = logstream.max_rowid()
+        scans = []
+        real_list = logstream.list_events
+
+        def spy(**kwargs):
+            if "since_rowid" in kwargs:
+                scans.append(kwargs["since_rowid"])
+            return real_list(**kwargs)
+
+        monkeypatch.setattr(logstream, "list_events", spy)
+        result = logstream.wait_events(
+            timeout_ms=200, poll_interval_s=0.01, correlation_id="never_matches"
+        )
+        assert result["timed_out"] is True
+        assert len(scans) >= 2
+        assert scans[0] == 0
+        assert all(bound == eof for bound in scans[1:])
+
+    def test_watermark_never_skips_later_append(self, logstream):
+        """An event appended after the watermark passed its position must
+        still be found by an in-flight wait."""
+        _append(logstream, correlation_id="old")
+        results = {}
+
+        def waiter():
+            results["wait"] = logstream.wait_events(
+                timeout_ms=10_000, poll_interval_s=0.02, correlation_id="late"
+            )
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        time.sleep(0.08)  # let the waiter's first polls advance the watermark
+        _append(logstream, correlation_id="late")
+        t.join(timeout=15)
+        assert not t.is_alive()
+        assert results["wait"]["timed_out"] is False
+        assert results["wait"]["events"][0]["correlation_id"] == "late"
 
 
 # ── Artifacts ─────────────────────────────────────────────────────────────
@@ -609,6 +692,34 @@ class TestWatchEvents:
         matched, _ = next(resumed)
         assert [e["id"] for e in matched] == [second["id"]]
         resumed.close()
+
+    def test_zero_rounds_scan_forward_across_rounds(self, logstream, monkeypatch):
+        """GH-918: a watch whose filter never matches must not re-read the
+        same judged rows on every round. The event-id cursor only advances
+        past matched events, so a permanently unmatched watcher re-scanned
+        the whole gap at every poll, forever — the idle-hub CPU burn."""
+        for i in range(5):
+            _append(logstream, correlation_id=f"other_{i}")
+        eof = logstream.max_rowid()
+        round_bounds = []
+        real_wait = logstream.wait_events
+
+        def spy(**kwargs):
+            round_bounds.append(kwargs.get("since_rowid", 0))
+            return real_wait(**kwargs)
+
+        monkeypatch.setattr(logstream, "wait_events", spy)
+        watcher = logstream.watch_events(
+            types={"nothing"}, poll_timeout_ms=60, poll_interval_s=0.01
+        )
+        try:
+            for _ in range(3):
+                matched, _ = next(watcher)
+                assert matched == []
+        finally:
+            watcher.close()
+        assert round_bounds[0] == 0
+        assert all(bound == eof for bound in round_bounds[1:])
 
     def test_self_broadcast_does_not_wake_the_author(self, logstream):
         """End-to-end version of the --agent bug, through the real store."""

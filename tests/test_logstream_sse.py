@@ -130,6 +130,66 @@ class TestSSEStream:
         finally:
             conn.close()
 
+    def test_never_matching_filter_scans_forward_only(self, http_server, monkeypatch):
+        """GH-918: the SSE tail carries a rowid watermark, not an event cursor.
+
+        A watcher whose filter stops matching re-queried the whole gap
+        between its last match and the end of the log at every poll —
+        two such tailers held an otherwise idle hub at multiple cores for
+        a day. The seam is the poll query: after a poll read to the end of
+        the log and matched nothing, the next poll must start there, and
+        a later matching event must still arrive.
+        """
+        port, _ = http_server
+        from mempalace import logstream as logstream_mod
+
+        # The http fragment is exec'd into the mcp_server namespace (see
+        # mcp_server/__init__.py), so its globals are patched there.
+        monkeypatch.setattr(mcp, "_SSE_POLL_BASE_S", 0.01)
+        monkeypatch.setattr(mcp, "_SSE_POLL_JITTER_S", 0.02)
+
+        first = _append(body="oldest, does not match")
+        for i in range(4):
+            _append(body=f"noise {i}")
+        eof = first["seq"] + 4
+        scans = []
+        real_list = logstream_mod.Logstream.list_events
+
+        def spy(self, **kwargs):
+            if "since_rowid" in kwargs:
+                scans.append(kwargs["since_rowid"])
+            return real_list(self, **kwargs)
+
+        monkeypatch.setattr(logstream_mod.Logstream, "list_events", spy)
+
+        conn, resp = _open_stream(
+            port, query="?room=nomatch", headers={"Last-Event-ID": first["id"]}
+        )
+        assert resp.status == 200
+        try:
+            deadline = time.monotonic() + 8
+            while len(scans) < 3 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(scans) >= 3
+            assert scans[0] == first["seq"]  # replay starts at the resolved cursor
+            assert all(bound == eof for bound in scans[1:])  # gap never reopens
+
+            # Forward-only scanning must still deliver a later match.
+            matched = mcp.tool_event_append(
+                type="task.request",
+                stream="project/mempalace",
+                room="nomatch",
+                topic=None,
+                from_agent="mac-claude",
+                to_agent="windows-codex",
+                correlation_id="task_sse",
+                body="now the filter matches",
+            )["event"]
+            frames = _read_frames(resp, 1)
+            assert [f["id"] for f in frames] == [matched["id"]]
+        finally:
+            conn.close()
+
     def test_filters_scope_the_stream(self, http_server):
         port, _ = http_server
         conn, resp = _open_stream(port, query="?correlation_id=task_wanted")

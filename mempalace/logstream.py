@@ -1026,6 +1026,8 @@ class Logstream:
         status: str = None,
         since_event_id: str = None,
         before_event_id: str = None,
+        since_rowid: int = None,
+        until_rowid: int = None,
         since_created_at: str = None,
         limit: int = DEFAULT_LIST_LIMIT,
         order: str = "asc",
@@ -1039,6 +1041,13 @@ class Logstream:
           or output ordering.
         - ``before_event_id`` filters strictly BEFORE that event in append
           order (``rowid < anchor``) for reverse / historical paging.
+        - ``since_rowid`` / ``until_rowid`` are the raw append-position
+          bounds behind those id cursors, for poll loops that must advance
+          a scan watermark past rows that matched nothing (see
+          :meth:`max_rowid`). ``since_rowid`` is exclusive (``rowid >``),
+          ``until_rowid`` inclusive (``rowid <=``): a poll reads exactly
+          ``(scan watermark, high-water mark]``. They narrow, never widen:
+          combine with the id cursors by AND, never replace them.
         - ``order`` is ``'asc'`` (oldest first, default) or ``'desc'`` (newest first).
         - ``since_created_at`` is inclusive (``>=``) so second-granularity
           timestamps never skip events; callers dedup by ``id``.
@@ -1057,6 +1066,11 @@ class Logstream:
         status = _sanitize_status(status)
         since_event_id = _sanitize_routing(since_event_id, "since_event_id", required=False)
         before_event_id = _sanitize_routing(before_event_id, "before_event_id", required=False)
+        for name, value in (("since_rowid", since_rowid), ("until_rowid", until_rowid)):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise ValueError(f"{name} must be a non-negative integer")
         since_created_at = sanitize_iso_temporal(since_created_at, "since_created_at") or None
         if order is None:
             order = "asc"
@@ -1107,6 +1121,12 @@ class Logstream:
                     raise ValueError(f"before_event_id {before_event_id!r} not found")
                 where.append("rowid < ?")
                 params.append(before_anchor["rowid"])
+            if since_rowid is not None:
+                where.append("rowid > ?")
+                params.append(since_rowid)
+            if until_rowid is not None:
+                where.append("rowid <= ?")
+                params.append(until_rowid)
 
             order_clause = "DESC" if order == "desc" else "ASC"
             sql = "SELECT rowid, * FROM events"
@@ -1129,10 +1149,35 @@ class Logstream:
             row = conn.execute("SELECT id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
         return row["id"] if row is not None else None
 
+    def max_rowid(self) -> int:
+        """The append high-water mark: newest rowid, 0 on an empty log.
+
+        A poll loop reads this before its query and moves its scan
+        watermark to the value read, even when the query matched nothing:
+        the log is append-only, so a row can only ever appear at a rowid
+        above what the poll scanned. Without this a watcher whose filter
+        stops matching re-scans every unmatched row from its last matched
+        id on every poll, forever — the hub burned cores exactly that way
+        on two SSE tailers (GH-918).
+        """
+        with self._lock:
+            conn = self._conn()
+            row = conn.execute("SELECT MAX(rowid) AS m FROM events").fetchone()
+        return int(row["m"]) if row is not None and row["m"] is not None else 0
+
+    def rowid_of_event(self, event_id: str) -> Optional[int]:
+        """Append position of an event id, or None if it is not in the log."""
+        event_id = _sanitize_routing(event_id, "event_id")
+        with self._lock:
+            conn = self._conn()
+            row = conn.execute("SELECT rowid FROM events WHERE id = ?", (event_id,)).fetchone()
+        return int(row["rowid"]) if row is not None else None
+
     def wait_events(
         self,
         timeout_ms: int = 60_000,
         poll_interval_s: float = None,
+        since_rowid: int = 0,
         **filters,
     ) -> dict:
         """Block until at least one matching event exists or timeout expires.
@@ -1144,17 +1189,34 @@ class Logstream:
 
         ``filters`` accepts the same keyword filters as :meth:`list_events`.
         ``poll_interval_s`` pins the sleep (tests); default is jittered.
+
+        Polls that match nothing advance an internal scan watermark to the
+        high-water mark read before the poll (see :meth:`max_rowid`), so a
+        waiter whose filter matches nothing costs one bounded scan per wait
+        instead of one full rescan per poll. ``since_rowid`` carries a
+        caller's watermark across calls (see :meth:`watch_events`).
         """
         if not isinstance(timeout_ms, (int, float)) or timeout_ms < 0:
             raise ValueError("timeout_ms must be a non-negative number")
+        if since_rowid is None:
+            since_rowid = 0
+        if isinstance(since_rowid, bool) or not isinstance(since_rowid, int) or since_rowid < 0:
+            raise ValueError("since_rowid must be a non-negative integer")
         timeout_ms = min(timeout_ms, MAX_WAIT_TIMEOUT_MS)
         deadline = time.monotonic() + timeout_ms / 1000.0
 
         attempt = 0
+        scan_rowid = since_rowid
         while True:
-            events = self.list_events(**filters)
+            high_water = self.max_rowid()
+            events = self.list_events(since_rowid=scan_rowid, **filters)
             if events:
                 return {"timed_out": False, "events": events}
+            # The poll read every row in (scan_rowid, live EOF] and none
+            # matched. Rows above high_water arrived after the pre-poll read
+            # and stay in the next poll's range; rows at or below it can
+            # never match either, so re-reading them is pure CPU.
+            scan_rowid = max(scan_rowid, high_water)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {"timed_out": True, "events": []}
@@ -1197,6 +1259,7 @@ class Logstream:
         :func:`event_matches_watch`.
         """
         pushdown = pushdown_watch_filters(spec)
+        scan_rowid = 0
         while True:
             timeout = poll_timeout_ms() if callable(poll_timeout_ms) else poll_timeout_ms
             if timeout is not None and int(timeout) <= 0:
@@ -1207,13 +1270,20 @@ class Logstream:
                 # instead of waiting out another long-poll.
                 yield [], cursor
                 continue
+            # The high-water mark read before the round bounds what the
+            # round can have judged: the cursor alone only advances past
+            # matched events, so a watch whose filter stops matching would
+            # re-scan every unmatched row on every round, forever (GH-918).
+            round_high = self.max_rowid()
             result = self.wait_events(
                 timeout_ms=timeout,
                 since_event_id=cursor,
                 limit=limit,
                 poll_interval_s=poll_interval_s,
+                since_rowid=scan_rowid,
                 **pushdown,
             )
+            scan_rowid = max(scan_rowid, round_high)
             events = result.get("events") or []
             if not events:
                 yield [], cursor

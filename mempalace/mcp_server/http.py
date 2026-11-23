@@ -1251,23 +1251,37 @@ def _http_serve_logstream_stream(handler) -> None:
     }
     cursor = query.get("since_event_id") or handler.headers.get("Last-Event-ID") or None
 
-    def _list_after(after_id):
+    def _scan_window(scan_rowid, high_water):
         return _call_logstream(
-            lambda ls: ls.list_events(since_event_id=after_id, limit=_SSE_BATCH_LIMIT, **filters)
+            lambda ls: ls.list_events(
+                since_rowid=scan_rowid,
+                until_rowid=high_water,
+                limit=_SSE_BATCH_LIMIT,
+                **filters,
+            )
         )
 
     try:
-        if cursor is None:
+        # Resolve the client's cursor once, to an append position. The poll
+        # loop below carries a rowid watermark, not an event id: an event-id
+        # cursor only advances past matched events, so a watcher whose
+        # filter stops matching re-queried the whole gap between it and the
+        # end of the log on every poll — two such tailers held the idle hub
+        # at multiple cores for a day (GH-918). A row can only appear above
+        # the high-water mark read before a poll, so a poll that read to it
+        # never has to read those rows again, matched or not.
+        if cursor is not None:
+            scan_rowid = _call_logstream(lambda ls: ls.rowid_of_event(cursor))
+            if scan_rowid is None:
+                raise ValueError(f"since_event_id {cursor!r} not found")
+        else:
             # Live tail: only post-connect events. On an empty log the
-            # cursor stays None and the whole log is post-connect.
-            cursor = _call_logstream(lambda ls: ls.latest_event_id())
+            # watermark is 0 and the whole log is post-connect.
+            scan_rowid = _call_logstream(lambda ls: ls.max_rowid())
         # Validate filters (and an explicit cursor) before committing to a
         # streaming response — errors must be a clean 400, not a half-open
         # stream.
-        if cursor:
-            _list_after(cursor)
-        else:
-            _call_logstream(lambda ls: ls.list_events(limit=1, **filters))
+        _call_logstream(lambda ls: ls.list_events(limit=1, **filters))
     except ValueError as exc:
         handler._send_json(400, {"error": str(exc)})
         return
@@ -1293,18 +1307,14 @@ def _http_serve_logstream_stream(handler) -> None:
         last_write = time.monotonic()
         while True:
             _last_request_time = time.monotonic()
-            events = (
-                _list_after(cursor)
-                if cursor
-                else _call_logstream(lambda ls: ls.list_events(limit=_SSE_BATCH_LIMIT, **filters))
-            )
+            high_water = _call_logstream(lambda ls: ls.max_rowid())
+            events = _scan_window(scan_rowid, high_water)
             for event in events:
                 # One SSE field per id: a line break in an id (a remote event
                 # applied before ids were checked) must not open another field.
                 event_id = str(event["id"]).replace("\r", " ").replace("\n", " ")
                 frame = f"id: {event_id}\nevent: logstream\ndata: {dumps_internal(event)}\n\n"
                 handler.wfile.write(frame.encode("utf-8"))
-                cursor = event["id"]
                 last_write = time.monotonic()
             if events:
                 handler.wfile.flush()
@@ -1312,6 +1322,14 @@ def _http_serve_logstream_stream(handler) -> None:
                 handler.wfile.write(b": ping\n\n")
                 handler.wfile.flush()
                 last_write = time.monotonic()
+            if len(events) >= _SSE_BATCH_LIMIT:
+                # A full batch may have left the window undrained: move the
+                # watermark only to what was actually delivered. "seq" is
+                # the row's local append position (see _event_dict).
+                scan_rowid = max(scan_rowid, int(events[-1]["seq"]))
+            else:
+                # The window drained, matches or not; those rows are judged.
+                scan_rowid = high_water
             time.sleep(_SSE_POLL_BASE_S + random.random() * _SSE_POLL_JITTER_S)
     except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
         pass  # client went away — the normal way an SSE stream ends
